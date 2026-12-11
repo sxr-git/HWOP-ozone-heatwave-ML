@@ -98,6 +98,11 @@ def load_configuration(config_path):
         "GAM_RANDOM_SEED": int(raw["gam"]["random_seed"]),
         "GAM_CLIP_PERCENTILES": tuple(raw["gam"]["clip_percentiles"]),
         "GAM_MASK_THRESHOLD": float(raw["gam"]["mask_threshold"]),
+        "GAM_LAM_GRID": np.asarray(raw["gam"].get("lam_grid", np.logspace(-3, 3, 11)), dtype=float),
+        "GAM_LAM_RANDOM_CANDIDATES": int(raw["gam"].get("lam_random_candidates", 40)),
+        "GAM_LAM_RANDOM_SEED": int(raw["gam"].get("lam_random_seed", 42)),
+        "GAM_LAM_MIN": float(raw["gam"].get("lam_min", 1e-3)),
+        "GAM_LAM_MAX": float(raw["gam"].get("lam_max", 1e3)),
         "SHOW_PLOTS": False,
     }
     if not set(cfg["BASE_FEATURES"]).issubset({"q", "blh", "ssr", "tcc", "u10", "v10", "VPD", "swvl1", "sshf", "slhf"}):
@@ -110,6 +115,10 @@ def load_configuration(config_path):
         raise ValueError("Bootstrap block_days and replicates must be positive.")
     if cfg["GAM_FIT_MODE"] not in {"HW", "O3"}:
         raise ValueError("gam.fit_mode must be either 'HW' or 'O3'.")
+    if cfg["GAM_LAM_GRID"].ndim != 1 or cfg["GAM_LAM_GRID"].size < 2 or not np.all(np.isfinite(cfg["GAM_LAM_GRID"])) or np.any(cfg["GAM_LAM_GRID"] <= 0):
+        raise ValueError("gam.lam_grid must contain at least two finite, positive values.")
+    if cfg["GAM_LAM_RANDOM_CANDIDATES"] < 1 or not (0 < cfg["GAM_LAM_MIN"] < cfg["GAM_LAM_MAX"]):
+        raise ValueError("GAM random-search settings are invalid.")
     return cfg, raw
 
 def validate_input_files():
@@ -1330,6 +1339,14 @@ def _format_pvalue(p):
         return r"$p$ = NA"
     return r"$p$ < 0.001" if p < 0.001 else rf"$p$ = {p:.3f}"
 
+def _gam_lambda_vector(gam):
+    values = []
+    for term in gam.terms:
+        if getattr(term, "isintercept", False):
+            continue
+        values.extend(np.asarray(term.lam, dtype=float).ravel().tolist())
+    return np.asarray(values, dtype=float)
+
 def run_gam_analysis():
     try:
         from pygam import LinearGAM, s, te
@@ -1369,11 +1386,53 @@ def run_gam_analysis():
     lo, hi = CFG["GAM_CLIP_PERCENTILES"]
     y, x_q, x_t, x_s, x_v = [np.clip(a, *np.nanpercentile(a, [lo, hi])) for a in (y, x_q, x_t, x_s, x_v)]
     X = np.column_stack([x_q, x_t, x_s, x_d, x_v])
-    gam = LinearGAM(
-        s(0, n_splines=6, lam=0.05) + s(1, n_splines=15) +
+    gam_template = LinearGAM(
+        s(0, n_splines=6) + s(1, n_splines=15) +
         s(2, n_splines=10) + s(3, n_splines=4) + s(4, n_splines=10) +
-        te(0, 1, n_splines=[8, 8], lam=0.35)
-    ).fit(X, y)
+        te(0, 1, n_splines=[8, 8])
+    )
+    n_penalties = sum(
+        np.asarray(term.lam, dtype=float).size
+        for term in gam_template.terms
+        if not getattr(term, "isintercept", False)
+    )
+    shared_lams = np.repeat(CFG["GAM_LAM_GRID"][:, None], n_penalties, axis=1)
+    rng_lam = np.random.default_rng(CFG["GAM_LAM_RANDOM_SEED"])
+    independent_lams = 10.0 ** rng_lam.uniform(
+        np.log10(CFG["GAM_LAM_MIN"]),
+        np.log10(CFG["GAM_LAM_MAX"]),
+        size=(CFG["GAM_LAM_RANDOM_CANDIDATES"], n_penalties)
+    )
+    candidate_lams = np.vstack([shared_lams, independent_lams])
+    model_scores = gam_template.gridsearch(
+        X, y, lam=candidate_lams, objective="GCV",
+        progress=False, return_scores=True, keep_best=False
+    )
+    scored_models = [(model, float(score), _gam_lambda_vector(model))
+                     for model, score in model_scores.items()]
+    shared_models = [item for item in scored_models
+                     if item[2].size == n_penalties and np.allclose(item[2], item[2][0])]
+    independent_models = [item for item in scored_models
+                          if item[2].size == n_penalties and not np.allclose(item[2], item[2][0])]
+    if not shared_models or not independent_models:
+        raise RuntimeError("GAM GCV search did not return both shared- and independent-lambda fits.")
+    best_shared = min(shared_models, key=lambda item: item[1])
+    best_independent = min(independent_models, key=lambda item: item[1])
+    if best_independent[1] < best_shared[1]:
+        gam = best_independent[0]
+        selected_smoothing = "independent"
+    else:
+        gam = best_shared[0]
+        selected_smoothing = "shared"
+    probe_idx = np.linspace(0, len(X) - 1, min(20000, len(X)), dtype=int)
+    pred_diff = best_independent[0].predict(X[probe_idx]) - best_shared[0].predict(X[probe_idx])
+    LOGGER.info(
+        "GAM GCV comparison: shared=%.6g; independent=%.6g; selected=%s; "
+        "prediction MAE difference=%.6g",
+        best_shared[1], best_independent[1], selected_smoothing,
+        float(np.mean(np.abs(pred_diff)))
+    )
+    LOGGER.info("Selected GAM lambda vector: %s", np.round(_gam_lambda_vector(gam), 6).tolist())
     pvals = np.asarray(gam.statistics_["p_values"])
     term_indices = [i for i, term in enumerate(gam.terms) if not getattr(term, "isintercept", False)]
     if len(term_indices) != 6 or max(term_indices) >= pvals.size:
