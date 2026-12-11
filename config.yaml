@@ -1,0 +1,131 @@
+period:
+  start: '2005-06-01'
+  end: '2024-08-31'
+domain:
+  lat_min: 18
+  lat_max: 47
+  lon_min: 100
+  lon_max: 125
+files:
+  model_masks:
+    Hot-dry: data/ERA5_pureTd_2005_2024_JJA_hw_china_nan.nc
+    Warm-humid: data/ERA5_pureTw_2005_2024_JJA_hw_china_nan.nc
+    Hot-humid: data/ERA5_TdTw_2005_2024_JJA_hw_china_nan.nc
+  gam_masks:
+    HD: data/ERA5_pureTd_2005_2024_JJA_hw_china_0.nc
+    WH: data/ERA5_pureTw_2005_2024_JJA_hw_china_0.nc
+    HH: data/ERA5_TdTw_2005_2024_JJA_hw_china_0.nc
+  ozone: data/O3_2005_2024_china_JJA.nc
+  t2m: data/ERA5_Tmax_2005_2024_china_JJA.nc
+  specific_humidity: data/daymean_q_2005_2024_JJA_china.nc
+  wet_bulb_temperature: data/tw_daymean_2005_2024_JJA_china1.nc
+  vpd: data/daymean_VPD2m_2005_2024_JJA_china_mask.nc
+  blh: data/BLH_2005_2024_JJA.nc
+  ssr: data/ERA5_surface_net_solar_radiation_WM-2_2005_2024_JJA_bjh.nc
+  tcc: data/ERA5_total_cloud_cover_2005_2024_JJA_mask.nc
+  u10: data/10m_u_component_of_wind_2005_2024_JJA_china.nc
+  v10: data/10m_v_component_of_wind_2005_2024_JJA_china.nc
+  swvl1: data/daymean_volumetric_soil_water_layer_1_2005_2024china_mask_small_01.nc
+  sshf: data/surface_sensible_heatflux_WM-2_2005_2024_JJA.nc
+  slhf: data/surface_latent_heatflux_WM-2_2005_2024_MJJAS.nc
+variables:
+  model_mask: __xarray_dataarray_variable__
+  gam_mask: null
+  ozone: O3
+  t2m: t2m
+  tw: tw
+  q: q
+  VPD: VPD
+  blh: blh
+  ssr: ssr
+  tcc: tcc
+  u10: u10
+  v10: v10
+  swvl1: swvl1
+  sshf: sshf
+  slhf: slhf
+analyses:
+  gam: true
+  hstar: true
+  vpd_exclusion: true
+model:
+  ozone_threshold: 160.0
+  features:
+  - q
+  - blh
+  - ssr
+  - tcc
+  - u10
+  - v10
+  - VPD
+  - swvl1
+  - sshf
+  - slhf
+  negative_per_positive: 5
+  negative_cap_per_day: 50000
+  negative_if_no_positive_day: 1000
+  random_seed: 42
+  split:
+  - 0.8
+  - 0.1
+  - 0.1
+  shap_reference_sample: 20000
+  flux_upward_positive: true
+  xgboost:
+    objective: binary:logistic
+    eval_metric: auc
+    eta: 0.03
+    max_depth: 6
+    min_child_weight: 5
+    subsample: 0.8
+    colsample_bytree: 0.8
+    lambda: 1.0
+    tree_method: hist
+    scale_pos_weight: 1.0
+    num_boost_round: 3000
+    early_stopping_rounds: 100
+  hstar_curve:
+    n_bins: 30
+    min_count: 80
+    smooth_scale: 0.5
+gam:
+  fit_mode: HW
+  max_samples: 500000
+  random_seed: 42
+  clip_percentiles:
+  - 0.5
+  - 99.5
+  mask_threshold: 0.5
+bootstrap:
+  enabled: true
+  replicates: 1000
+  block_days: 7
+sensitivity:
+  curve_fitting: true
+  training_sampling: true
+  model_configuration: true
+  feature_groups: true
+  negative_ratios:
+  - 3
+  - 10
+  seeds:
+  - 123
+  - 2026
+  model_variants:
+    shallower_depth4:
+      max_depth: 4
+    deeper_depth8:
+      max_depth: 8
+    higher_min_child_weight:
+      min_child_weight: 10
+  feature_groups_to_drop:
+    without_land_surface_terms:
+    - swvl1
+    - sshf
+    - slhf
+    without_wind_terms:
+    - u10
+    - v10
+outputs:
+  save_models: true
+output_dir: results
